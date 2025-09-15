@@ -1,0 +1,428 @@
+---
+
+title: Examples
+description: End-to-end examples (Test & Live) in Node, Python, PHP, and Go — plus how to handle success/failure returns in your app.
+-------------------------------------------------------------------------------------------------------------------------------------
+
+This page shows **complete, working examples** to create an off-site payment request and then handle the **redirect back** to your app via `success_url` / `fail_url`.
+
+> **All request body values must be strings.**
+> Test currency: `"840"` (USD). Live currency: `"780"` (TTD).
+> Auth header: `Authorization: Bearer <API_KEY>`.
+
+---
+
+## The full payment flow
+
+1. **Your server** makes a `POST` to Hexakode **Create Payment** endpoint (Test or Live) with:
+
+   - `order_id`, `total_amount`, `currency`, `customer_email`, `customer_name`, `user_id`, optional `fee_structure`, and your `success_url` / `fail_url`.
+
+2. Hexakode responds with `{ "redirect": "<payment_form_url>" }`.
+3. You **redirect the customer’s browser** to the given URL. This shows **Scotiabank’s hosted payment page**.
+4. Customer enters their card.
+
+   - **Test** cards: `4147463011110083`, any future expiry, any 3-digit CVV.
+
+5. The processor completes payment and **Hexakode updates the invoice** (idempotent).
+6. Hexakode **redirects the customer** to the URL you provided:
+
+   - `success_url` if the charge succeeded
+   - `fail_url` if it failed
+   - You typically include helpful query params (e.g., `payment_status` and `order_id`) so your UI can show a result screen.
+
+7. (Optional) Your app may show a “Thank you” page and reconcile by querying your own records.
+
+> Ensure your `success_url` and `fail_url` routes are **publicly accessible** and do **not** require auth.
+
+---
+
+## Environment & endpoints
+
+- **Test** (sandbox):
+
+  - Endpoint: `POST https://api.hexakode-invoicing.com/api/test/off-site/create-payment`
+  - API key: your **Test** key
+  - `currency`: `"840"`
+
+- **Live** (production):
+
+  - Endpoint: `POST https://api.hexakode-invoicing.com/api/prod/off-site/create-payment`
+  - API key: your **Live** key
+  - `currency`: `"780"`
+
+> Use **Test** while integrating. Switch to **Live** only after your account is verified.
+
+---
+
+## Common request body (strings only)
+
+```json
+{
+  "order_id": "INV-1001",
+  "total_amount": "250.00",
+  "currency": "780",
+  "customer_email": "buyer@example.com",
+  "customer_name": "Buyer Name",
+  "success_url": "https://merchant.com/return?payment_status=success&order_id=INV-1001",
+  "fail_url": "https://merchant.com/return?payment_status=failure&order_id=INV-1001",
+  "user_id": "clerk_authId_abc123",
+  "fee_structure": "customer_pays"
+}
+```
+
+### `fee_structure` options
+
+- `customer_pays` — customer pays invoice **+ full processing fee**
+- `split` — customer pays invoice **+ half fee** (merchant absorbs the other half)
+- `merchant_pays` — customer pays **invoice only** (merchant absorbs the fee)
+
+Internally, your invoice’s `valueInCents` is what **you receive**; the **customer total** is adjusted based on `fee_structure`.
+
+---
+
+## Node (Express)
+
+### Create Payment (Test/Live)
+
+```ts
+// server.ts
+import express from "express";
+
+const app = express();
+app.use(express.json());
+
+const IS_LIVE = process.env.HEXAKODE_ENV === "live";
+const API_BASE = IS_LIVE
+  ? "https://api.hexakode-invoicing.com/api/prod/off-site/create-payment"
+  : "https://api.hexakode-invoicing.com/api/test/off-site/create-payment";
+
+const API_KEY = IS_LIVE
+  ? process.env.HEXAKODE_LIVE_KEY!
+  : process.env.HEXAKODE_TEST_KEY!;
+const USER_ID = process.env.HEXAKODE_USER_ID!; // your Clerk authId
+const CURRENCY = IS_LIVE ? "780" : "840";
+
+app.post("/pay", async (req, res) => {
+  const orderId = "INV-" + Date.now();
+
+  const payload = {
+    order_id: orderId,
+    total_amount: "250.00",
+    currency: CURRENCY,
+    customer_email: "buyer@example.com",
+    customer_name: "Buyer Name",
+    success_url: `https://yourapp.com/return?payment_status=success&order_id=${orderId}`,
+    fail_url: `https://yourapp.com/return?payment_status=failure&order_id=${orderId}`,
+    user_id: USER_ID,
+    fee_structure: "customer_pays",
+  };
+
+  const response = await fetch(API_BASE, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${API_KEY}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+
+  if (!response.ok) {
+    const err = await response.text();
+    return res.status(400).send(err);
+  }
+
+  const data = await response.json(); // { redirect: "..." }
+  return res.redirect(302, data.redirect);
+});
+
+// Show result page
+app.get("/return", (req, res) => {
+  const { payment_status, order_id } = req.query;
+  // You can look up your own DB by order_id to show details
+  res.send(
+    payment_status === "success"
+      ? `Payment for ${order_id} succeeded!`
+      : `Payment for ${order_id} failed.`
+  );
+});
+
+app.listen(3000, () => console.log("Server running on http://localhost:3000"));
+```
+
+---
+
+## Python (Flask)
+
+### Create Payment (Test/Live)
+
+```python
+# app.py
+import os
+from flask import Flask, request, redirect, jsonify
+import requests
+from urllib.parse import urlencode
+
+app = Flask(__name__)
+
+IS_LIVE = os.getenv("HEXAKODE_ENV") == "live"
+API_BASE = "https://api.hexakode-invoicing.com/api/prod/off-site/create-payment" if IS_LIVE \
+    else "https://api.hexakode-invoicing.com/api/test/off-site/create-payment"
+API_KEY = os.getenv("HEXAKODE_LIVE_KEY") if IS_LIVE else os.getenv("HEXAKODE_TEST_KEY")
+USER_ID = os.getenv("HEXAKODE_USER_ID")
+CURRENCY = "780" if IS_LIVE else "840"
+
+@app.post("/pay")
+def pay():
+    order_id = f"INV-{int(__import__('time').time())}"
+    params_success = {"payment_status": "success", "order_id": order_id}
+    params_fail = {"payment_status": "failure", "order_id": order_id}
+
+    payload = {
+        "order_id": order_id,
+        "total_amount": "250.00",
+        "currency": CURRENCY,
+        "customer_email": "buyer@example.com",
+        "customer_name": "Buyer Name",
+        "success_url": f"https://yourapp.com/return?{urlencode(params_success)}",
+        "fail_url": f"https://yourapp.com/return?{urlencode(params_fail)}",
+        "user_id": USER_ID,
+        "fee_structure": "customer_pays"
+    }
+
+    resp = requests.post(API_BASE, json=payload, headers={
+        "Authorization": f"Bearer {API_KEY}",
+        "Content-Type": "application/json"
+    })
+
+    if resp.status_code != 200:
+        return jsonify({"error": resp.text}), 400
+
+    data = resp.json()
+    return redirect(data["redirect"], code=302)
+
+@app.get("/return")
+def payment_return():
+    payment_status = request.args.get("payment_status")
+    order_id = request.args.get("order_id")
+    # Optionally check your DB for order_id and render a receipt
+    if payment_status == "success":
+        return f"Payment for {order_id} succeeded!"
+    return f"Payment for {order_id} failed."
+
+if __name__ == "__main__":
+    app.run(port=5000, debug=True)
+```
+
+---
+
+## PHP
+
+### Create Payment (Test/Live)
+
+```php
+<?php
+// pay.php
+$is_live = getenv('HEXAKODE_ENV') === 'live';
+$endpoint = $is_live
+  ? 'https://api.hexakode-invoicing.com/api/prod/off-site/create-payment'
+  : 'https://api.hexakode-invoicing.com/api/test/off-site/create-payment';
+
+$api_key = $is_live ? getenv('HEXAKODE_LIVE_KEY') : getenv('HEXAKODE_TEST_KEY');
+$user_id = getenv('HEXAKODE_USER_ID');
+$currency = $is_live ? '780' : '840';
+
+$order_id = 'INV-' . time();
+
+$payload = [
+  'order_id' => $order_id,
+  'total_amount' => '250.00',
+  'currency' => $currency,
+  'customer_email' => 'buyer@example.com',
+  'customer_name' => 'Buyer Name',
+  'success_url' => 'https://yourapp.com/return.php?payment_status=success&order_id=' . $order_id,
+  'fail_url' => 'https://yourapp.com/return.php?payment_status=failure&order_id=' . $order_id,
+  'user_id' => $user_id,
+  'fee_structure' => 'customer_pays'
+];
+
+$ch = curl_init($endpoint);
+curl_setopt($ch, CURLOPT_POST, true);
+curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+curl_setopt($ch, CURLOPT_HTTPHEADER, [
+  'Authorization: Bearer ' . $api_key,
+  'Content-Type: application/json'
+]);
+curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($payload));
+
+$response = curl_exec($ch);
+$http_code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+if ($response === false || $http_code !== 200) {
+  http_response_code(400);
+  echo 'Error: ' . curl_error($ch) . ' ' . $response;
+  exit;
+}
+curl_close($ch);
+
+$data = json_decode($response, true); // ["redirect" => "..."]
+header('Location: ' . $data['redirect'], true, 302);
+exit;
+```
+
+### Handle return
+
+```php
+<?php
+// return.php
+$payment_status = $_GET['payment_status'] ?? '';
+$order_id = $_GET['order_id'] ?? '';
+
+if ($payment_status === 'success') {
+  echo "Payment for {$order_id} succeeded!";
+} else {
+  echo "Payment for {$order_id} failed.";
+}
+```
+
+---
+
+## Go
+
+### Create Payment (Test/Live)
+
+```go
+// main.go
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"log"
+	"net/http"
+	"os"
+	"time"
+)
+
+func main() {
+	http.HandleFunc("/pay", payHandler)
+	http.HandleFunc("/return", returnHandler)
+
+	log.Println("Listening on :8080")
+	log.Fatal(http.ListenAndServe(":8080", nil))
+}
+
+func payHandler(w http.ResponseWriter, r *http.Request) {
+	isLive := os.Getenv("HEXAKODE_ENV") == "live"
+	endpoint := "https://api.hexakode-invoicing.com/api/test/off-site/create-payment"
+	if isLive {
+		endpoint = "https://api.hexakode-invoicing.com/api/prod/off-site/create-payment"
+	}
+	apiKey := getenvOrDie(map[bool]string{true: "HEXAKODE_LIVE_KEY", false: "HEXAKODE_TEST_KEY"}[isLive])
+	userID := getenvOrDie("HEXAKODE_USER_ID")
+	currency := map[bool]string{true: "780", false: "840"}[isLive]
+
+	orderID := "INV-" + time.Now().Format("20060102150405")
+
+	payload := map[string]string{
+		"order_id":       orderID,
+		"total_amount":   "250.00",
+		"currency":       currency,
+		"customer_email": "buyer@example.com",
+		"customer_name":  "Buyer Name",
+		"success_url":    "http://localhost:8080/return?payment_status=success&order_id=" + orderID,
+		"fail_url":       "http://localhost:8080/return?payment_status=failure&order_id=" + orderID,
+		"user_id":        userID,
+		"fee_structure":  "customer_pays",
+	}
+
+	body, _ := json.Marshal(payload)
+
+	req, _ := http.NewRequest(http.MethodPost, endpoint, bytes.NewBuffer(body))
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		http.Error(w, "create payment failed", http.StatusBadRequest)
+		return
+	}
+	defer resp.Body.Close()
+
+	var data struct {
+		Redirect string `json:"redirect"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+		http.Error(w, "bad response", http.StatusBadRequest)
+		return
+	}
+
+	http.Redirect(w, r, data.Redirect, http.StatusFound)
+}
+
+func returnHandler(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	status := q.Get("payment_status")
+	orderID := q.Get("order_id")
+
+	if status == "success" {
+		w.Write([]byte("Payment for " + orderID + " succeeded!"))
+		return
+	}
+	w.Write([]byte("Payment for " + orderID + " failed."))
+}
+
+func getenvOrDie(key string) string {
+	val := os.Getenv(key)
+	if val == "" {
+		log.Fatalf("missing env: %s", key)
+	}
+	return val
+}
+```
+
+---
+
+## Incorporating `success_url` and `fail_url` in your app
+
+- **Choose a route** in your app (e.g., `/return`) that accepts two query params: `payment_status` and `order_id`.
+- **Build your URLs** when creating the payment request:
+
+  - `success_url = https://yourapp.com/return?payment_status=success&order_id=<ORDER_ID>`
+  - `fail_url = https://yourapp.com/return?payment_status=failure&order_id=<ORDER_ID>`
+
+- **Implement the route** to:
+
+  1. Read `payment_status` and `order_id`.
+  2. Display a success/failure UI (include order details from your DB).
+  3. Optionally trigger client-side actions: refresh recent orders, email receipt, analytics events, etc.
+
+> Hexakode already updates the invoice and credits balances server-side. Your return page is for **UX** (confirmation) and optional reconciliation in your system.
+
+### SPA pattern (React)
+
+If you created the payment from your API and returned the `redirect` up to the browser:
+
+```ts
+// After getting { redirect } from your backend:
+window.location.href = redirect;
+```
+
+Then on your `/return` route in React:
+
+```ts
+const params = new URLSearchParams(window.location.search);
+const status = params.get("payment_status");
+const orderId = params.get("order_id");
+// Show success/failure UI; optionally fetch your order by orderId
+```
+
+---
+
+## Troubleshooting
+
+- `401 Invalid API key or user_id mismatch` — ensure the `Authorization` header key belongs to the same merchant as `user_id`.
+- `403 Merchant not verified` — switch to **Live** only after verification completes.
+- `409 Invoice already paid` — safe to ignore; flow is idempotent.
+- Ensure `success_url`/`fail_url` are **public** (no login redirects) and use **HTTPS** in production.
+
+> For more details on fields, fee structures, currencies, and idempotency, see **Getting Started** and **Create Your First Request**.

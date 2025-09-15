@@ -1,0 +1,104 @@
+---
+title: Create Your First Request
+description: Make your first payment request to Hexakode Invoicing.
+---
+
+This guide walks you through creating your **first off-site payment** request. You’ll send a `POST` request to create an invoice and receive a **redirect URL** for the hosted payment page (Scotiabank). The customer pays securely there and is then sent back to your app via your `success_url` or `fail_url`.
+
+## Prerequisites
+
+- A Hexakode Invoicing account (see **Getting Started**) and a **verified** profile.
+- Your **API Key** and **User ID** (both **Test** and **Live**) from the **Developers** page.
+
+## Endpoint
+
+- **Test:** `POST https://api.hexakode-invoicing.com/api/test/off-site/create-payment`
+- **Live:** `POST https://api.hexakode-invoicing.com/api/prod/off-site/create-payment`
+
+> Use your **Test** keys and endpoint during integration. Switch to **Live** only after verification.
+
+## Authentication
+
+Send your API key using the **Authorization** header and include your `user_id` (your Clerk `authId`) in the body. The server validates that both belong to the **same merchant**.
+
+```http
+Authorization: Bearer <API_KEY>
+Content-Type: application/json
+```
+
+## Request Body
+
+> **All values must be strings.** (e.g., `"250.00"`, not `250`)
+
+| Field            | Type   | Required | Example                                                | Notes                                                                                   |
+| ---------------- | ------ | -------- | ------------------------------------------------------ | --------------------------------------------------------------------------------------- |
+| `order_id`       | string | Yes      | `"INV-1001"`                                           | Your unique reference for the order.                                                    |
+| `total_amount`   | string | Yes      | `"250.00"`                                             | Amount the **merchant expects to receive** (two decimals).                              |
+| `currency`       | string | Yes      | Test: `"840"`, Live: `"780"`                           | Numeric ISO code expected by the processor. **780 = TTD (live)**, **840 = USD (test)**. |
+| `customer_email` | string | Yes      | `"buyer@example.com"`                                  | Customer’s email.                                                                       |
+| `customer_name`  | string | Yes      | `"Buyer Name"`                                         | Customer’s full name.                                                                   |
+| `success_url`    | string | No       | `"https://merchant.com/return?payment_status=success"` | Redirect after **success**. If omitted, defaults to the invoice page in Hexakode.       |
+| `fail_url`       | string | No       | `"https://merchant.com/return?payment_status=failure"` | Redirect after **failure**.                                                             |
+| `user_id`        | string | Yes      | `"clerk_authId_abc123"`                                | Must match the authenticated API key’s user.                                            |
+| `fee_structure`  | string | No       | `"customer_pays"`                                      | One of: `customer_pays` \| `merchant_pays` \| `split`.                                  |
+
+### Fee structures
+
+- `customer_pays` — Customer is charged invoice **+ full processing fee**.
+- `split` — Customer is charged invoice **+ half of the fee**; merchant absorbs the other half.
+- `merchant_pays` — Customer is charged **only the invoice**; merchant absorbs the full fee.
+
+## Example: cURL (Test)
+
+```bash
+curl -X POST "https://api.hexakode-invoicing.com/api/test/off-site/create-payment" \
+  -H "Authorization: Bearer TEST_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "order_id": "INV-1001",
+    "total_amount": "250.00",
+    "currency": "780",
+    "customer_email": "buyer@example.com",
+    "customer_name": "Buyer Name",
+    "success_url": "https://merchant.com/return?payment_status=success&order_id=INV-1001",
+    "fail_url": "https://merchant.com/return?payment_status=failure&order_id=INV-1001",
+    "user_id": "clerk_authId_abc123",
+    "fee_structure": "customer_pays"
+  }'
+```
+
+## Response
+
+```json
+{
+  "redirect": "https://api.hexakode-invoicing.com/api/prod/payment-form?orderId=...&amount=...&currency=780&txndatetime=...&hash=..."
+}
+```
+
+- Open/redirect the customer’s browser to the `redirect` URL. This shows Scotiabank’s **hosted payment page** for secure card entry.
+- After payment, the customer is sent to your `success_url` or `fail_url`.
+
+## Testing Cards (Sandbox)
+
+- **PAN:** `4147463011110083`
+- **Expiry:** any future month/year (e.g., `12/29`)
+- **CVV:** any 3 digits (e.g., `123`)
+
+> Use the **Test** endpoint + **Test** API key + `currency = "840"` in sandbox.
+
+## Error Codes
+
+- `400` — Missing/invalid fields
+- `401` — Invalid API key or `user_id` mismatch
+- `403` — Merchant not verified (Live only)
+- `404` — Not found
+- `409` — Invoice already paid (idempotency safe)
+- `500` — Server error
+
+## Notes & Best Practices
+
+- **All request values must be strings.**
+- `order_id` should be unique per attempt; an internal order reference is also generated.
+- Ensure your `success_url` and `fail_url` are publicly accessible (no auth wall).
+- Log raw responses for reconciliation and audits.
+- When moving to **Live**, set `currency` to `"740"` and use your **Live** API key.
